@@ -1138,16 +1138,24 @@ function applyAll(){
    • Before uploading, the cloud version is compared with `base`. If another device wrote in the
      meantime the two copies are MERGED (session histories are unioned) instead of one replacing the other. */
 const CFGK='qorvexaSupa_v1',SYNCK='qorvexaSync_v1';
-let supaUrl='',supaKey='',syncMeta={base:null,dirty:false};
+let supaUrl='',supaKey='',supaLock='',syncMeta={base:null,dirty:false};
+/* Sync key: a private 256-bit key sent as x-qorvexa-key. Once the lock SQL (Settings → Cloud Sync) is run,
+   Supabase only shows gym_data to requests carrying it, so the shared anon key alone reads nothing. */
+const newLock=()=>[...crypto.getRandomValues(new Uint8Array(32))].map(b=>b.toString(16).padStart(2,'0')).join('');
+async function sha256Hex(t){const d=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(t));return[...new Uint8Array(d)].map(b=>b.toString(16).padStart(2,'0')).join('');}
+function lockSql(hash){
+  const chk=`encode(sha256(convert_to(coalesce(current_setting('request.headers', true)::json ->> 'x-qorvexa-key', ''), 'UTF8')), 'hex') = '${hash}'`;
+  return`alter table gym_data enable row level security;\ndrop policy if exists "allow all" on gym_data;\ndrop policy if exists qorvexa_owner on gym_data;\ncreate policy qorvexa_owner on gym_data for all to anon, authenticated\n  using (${chk})\n  with check (${chk});`;
+}
 function loadCfg(){
-  try{const c=JSON.parse(localStorage.getItem(CFGK)||'{}');supaUrl=c.url||'';supaKey=c.key||'';}catch(e){}
+  try{const c=JSON.parse(localStorage.getItem(CFGK)||'{}');supaUrl=c.url||'';supaKey=c.key||'';supaLock=c.lock||'';}catch(e){}
   try{const m=JSON.parse(localStorage.getItem(SYNCK)||'{}');syncMeta={base:m.base||null,dirty:!!m.dirty};}catch(e){}
 }
 function saveMeta(){try{localStorage.setItem(SYNCK,JSON.stringify(syncMeta));}catch(e){}}
-function saveCfg(u,k){
-  supaUrl=u.trim();supaKey=k.trim();
+function saveCfg(u,k,l){
+  supaUrl=u.trim();supaKey=k.trim();supaLock=(l||'').trim();
   syncMeta={base:null,dirty:false};saveMeta();            // another project is another history
-  try{localStorage.setItem(CFGK,JSON.stringify({url:supaUrl,key:supaKey}));}catch(e){}
+  try{localStorage.setItem(CFGK,JSON.stringify({url:supaUrl,key:supaKey,lock:supaLock}));}catch(e){}
 }
 function hasSupa(){return!!(supaUrl&&supaKey)}
 function setSyncDot(s){const d=$('syncDot');d.className='sync-dot';if(s)d.classList.add('show',s);}
@@ -1158,7 +1166,7 @@ async function supaFetch(method,body,cols){
   try{
     const r=await fetch(supaUrl.replace(/\/$/,'')+'/rest/v1/gym_data?id=eq.1'+(cols?'&select='+cols:''),{
       method,signal:ctl.signal,
-      headers:{'Content-Type':'application/json','apikey':supaKey,'Authorization':'Bearer '+supaKey,'Prefer':method==='GET'?'return=representation':'return=minimal'},
+      headers:{'Content-Type':'application/json','apikey':supaKey,'Authorization':'Bearer '+supaKey,'Prefer':method==='GET'?'return=representation':'return=minimal',...(supaLock?{'x-qorvexa-key':supaLock}:{})},
       body:body?JSON.stringify(body):undefined
     });
     if(!r.ok)throw new Error('HTTP '+r.status);
@@ -1292,14 +1300,14 @@ document.addEventListener('visibilitychange',()=>{
 });
 window.addEventListener('pagehide',()=>{if(S.updatedAt)saveLocal();});
 
-async function testSupa(url,key){
+async function testSupa(url,key,lock){
   try{
     const r=await fetch(url.replace(/\/$/,'')+'/rest/v1/gym_data?id=eq.1&select=id',{
-      headers:{'apikey':key,'Authorization':'Bearer '+key}
+      headers:{'apikey':key,'Authorization':'Bearer '+key,...(lock?{'x-qorvexa-key':lock}:{})}
     });
     if(!r.ok)throw new Error('HTTP '+r.status);
     const rows=await r.json();
-    if(!rows.length)throw new Error('row id=1 is missing — run the setup SQL below');
+    if(!rows.length)throw new Error('no data visible: run the setup SQL below, or paste the sync key from your other device');
     return'ok';
   }catch(e){return'err:'+e.message;}
 }
@@ -2806,30 +2814,43 @@ function renderSettings(){
   sr.appendChild(dot);sr.appendChild(stxt);sr.appendChild(tog);cCard.appendChild(sr);
   const form=el('div','supa-form');if(!supaFormOpen)form.classList.add('hidden');
   const note=el('div','');note.style.cssText='font-size:11px;color:var(--t3);line-height:1.7;padding:0 0 8px';
-  note.innerHTML='First time? Run in Supabase SQL editor:<br><code style="font-size:10px;background:var(--s3);padding:6px 8px;border-radius:8px;display:block;margin-top:6px;line-height:1.8;user-select:all">create table gym_data (id integer primary key default 1, data jsonb, updated_at timestamptz default now());<br>insert into gym_data (id,data) values (1,\'{}\');<br>alter table gym_data enable row level security;<br>create policy "allow all" on gym_data for all using (true) with check (true);</code>';
+  note.innerHTML='First time? Run in Supabase SQL editor:<br><code style="font-size:10px;background:var(--s3);padding:6px 8px;border-radius:8px;display:block;margin-top:6px;line-height:1.8;user-select:all">create table gym_data (id integer primary key default 1, data jsonb, updated_at timestamptz default now());<br>insert into gym_data (id,data) values (1,\'{}\');<br>alter table gym_data enable row level security;<br>-- then Save &amp; Test and run the lock SQL shown for your sync key</code>';
   const urlIn=el('input','cfg-in');urlIn.type='url';urlIn.placeholder='https://xxxx.supabase.co';urlIn.value=supaUrl;
   const keyIn=el('input','cfg-in');keyIn.type='password';keyIn.placeholder='anon public key';keyIn.value=supaKey;
+  const lockIn=el('input','cfg-in');lockIn.type='password';lockIn.placeholder='Sync key (same on every device; made for you if empty)';lockIn.value=supaLock;lockIn.autocomplete='off';
   const svBtn=el('button','cfg-save');svBtn.textContent='Save & Test';
   const stLbl=el('div','cfg-st');
   svBtn.addEventListener('click',async()=>{
-    const u=urlIn.value.trim(),k=keyIn.value.trim();
+    const u=urlIn.value.trim(),k=keyIn.value.trim(),l=lockIn.value.trim()||supaLock||newLock();
     if(!u||!k){stLbl.textContent='Enter both fields';stLbl.className='cfg-st err';return;}
+    if(!/^[A-Za-z0-9_-]{32,128}$/.test(l)){stLbl.textContent='Sync key must be 32–128 letters or digits';stLbl.className='cfg-st err';return;}
     stLbl.textContent='Testing…';stLbl.className='cfg-st';
-    const r=await testSupa(u,k);
+    const r=await testSupa(u,k,l);
     if(r.startsWith('err:')){stLbl.textContent='✗ '+r;stLbl.className='cfg-st err';return;}
-    saveCfg(u,k);
+    saveCfg(u,k,l);
     stLbl.textContent='✓ Connected';stLbl.className='cfg-st ok';
     supaFormOpen=false;
     const out=await syncNow({quiet:true});
     showToast({...SYNC_MSG,pushed:'✓ Connected — data backed up to cloud',error:'⚠ Connected, but the first sync failed — it will retry'}[out]||'✓ Supabase connected');
     renderSettings();
   });
-  form.appendChild(note);form.appendChild(urlIn);form.appendChild(keyIn);form.appendChild(svBtn);form.appendChild(stLbl);
+  form.appendChild(note);form.appendChild(urlIn);form.appendChild(keyIn);form.appendChild(lockIn);form.appendChild(svBtn);form.appendChild(stLbl);
   cCard.appendChild(form);
+  if(hasSupa()&&supaLock){                                   // lock gym_data to this sync key
+    const lk=el('div','');lk.style.cssText='font-size:11px;color:var(--t3);line-height:1.7;padding:8px 0;border-top:1px solid var(--div)';
+    lk.textContent='Lock your data to this sync key: run once in the Supabase SQL editor. Afterwards only devices with this key can read or change it.';
+    const code=el('code','');code.style.cssText='font-size:10px;background:var(--s3);padding:6px 8px;border-radius:8px;display:block;margin-top:6px;line-height:1.6;white-space:pre-wrap;word-break:break-all;user-select:all';
+    sha256Hex(supaLock).then(h=>{code.textContent=lockSql(h);});
+    const cp=el('button','sp-action');cp.innerHTML=mi('content_copy')+' Copy lock SQL';
+    cp.addEventListener('click',()=>{navigator.clipboard?.writeText(code.textContent).then(()=>showToast('Lock SQL copied'));});
+    const sk=el('button','sp-action');sk.innerHTML=mi('key')+' Copy sync key (for your other device)';
+    sk.addEventListener('click',()=>{navigator.clipboard?.writeText(supaLock).then(()=>showToast('Sync key copied'));});
+    lk.appendChild(code);cCard.appendChild(lk);cCard.appendChild(cp);cCard.appendChild(sk);
+  }
   if(hasSupa()){
     const dr=el('div','');dr.style.borderTop='1px solid var(--div)';
     const db=el('button','sp-action danger');db.innerHTML=mi('link_off')+' Disconnect Supabase';
-    db.addEventListener('click',()=>openConfirm('Disconnect?','Data stays locally.',()=>{saveCfg('','');supaFormOpen=false;setSyncDot('');renderSettings();showToast('Disconnected');}));
+    db.addEventListener('click',()=>openConfirm('Disconnect?','Data stays locally.',()=>{saveCfg('','',supaLock);supaFormOpen=false;setSyncDot('');renderSettings();showToast('Disconnected');}));
     dr.appendChild(db);cCard.appendChild(dr);
   }
 
